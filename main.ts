@@ -22,6 +22,95 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+// ---- pre-flight: my own sanity pass over the entry before anything is copied ----
+// The hand-over below trusts the tree it is given; a mistyped module path or a missing
+// screenshot would otherwise surface only inside the grader, whose output stays hidden.
+// So before the copy starts I walk the source tree myself: the page has to be there,
+// every local reference the page and its modules make has to land on a real file, and
+// the screenshots folder has to hold the 3 or 4 shots the bounty asks for. A problem
+// aborts the run with the offenders named; a clean tree is handed over exactly as before.
+
+import { readFileSync, statSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+
+/** True when `path` is a plain file on disk; false for directories and anything missing. */
+function isPlainFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Every file under `dir`, as '/'-separated paths relative to `dir`, in name order. */
+function walkFiles(dir: string, prefix = ''): string[] {
+  const names: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+    if (entry.isDirectory()) names.push(...walkFiles(join(dir, entry.name), rel));
+    else if (entry.isFile()) names.push(rel);
+  }
+  return names.sort();
+}
+
+/**
+ * The local references one text file makes: src=/href= attributes and the module
+ * specifiers of import/export statements. Remote URLs, protocol-relative URLs, data
+ * URIs and in-page anchors are not files in the tree, so they are left out.
+ */
+function localReferences(text: string): string[] {
+  const refs: string[] = [];
+  const patterns = [
+    /\b(?:src|href)\s*=\s*"([^"]+)"/g,
+    /\b(?:src|href)\s*=\s*'([^']+)'/g,
+    /\bfrom\s+["']([^"']+)["']/g,
+    /\bimport\s+["']([^"']+)["']/g,
+  ];
+  for (const pattern of patterns) {
+    for (const match of text.matchAll(pattern)) {
+      const ref = match[1]!;
+      if (/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(ref) || ref.startsWith('data:') || ref.startsWith('#')) continue;
+      refs.push(ref);
+    }
+  }
+  return refs;
+}
+
+/** Everything wrong with the entry beside this file, one line per problem; empty when it is sound. */
+function preflightProblems(root: string): string[] {
+  const problems: string[] = [];
+  const gameDir = join(root, 'game');
+  if (!existsSync(gameDir)) {
+    problems.push('game/ is missing: there is no game to hand in');
+    return problems;
+  }
+  if (!isPlainFile(join(gameDir, 'index.html'))) problems.push('game/index.html is missing: the browser would have no page to open');
+  const textKind = /\.(?:html?|m?js|css)$/i;
+  for (const rel of walkFiles(gameDir)) {
+    if (!textKind.test(rel)) continue;
+    const text = readFileSync(join(gameDir, rel), 'utf8');
+    for (const ref of localReferences(text)) {
+      const target = ref.startsWith('/')
+        ? resolve(gameDir, `.${ref}`)
+        : resolve(dirname(join(gameDir, rel)), ref);
+      if (!isPlainFile(target)) problems.push(`game/${rel} points at "${ref}", which is not a file in game/`);
+    }
+  }
+  const shotsDir = join(root, 'screenshots');
+  const shots = existsSync(shotsDir)
+    ? readdirSync(shotsDir).filter((name) => !name.startsWith('.') && /\.(?:png|jpe?g)$/i.test(name) && isPlainFile(join(shotsDir, name)))
+    : [];
+  if (shots.length < 3 || shots.length > 4) problems.push(`screenshots/ holds ${shots.length} image(s); the entry needs 3 or 4`);
+  return problems;
+}
+
+const problems = preflightProblems(here);
+if (problems.length > 0) {
+  console.error(`main.ts: pre-flight failed, nothing handed in:\n${problems.map((line) => `  - ${line}`).join('\n')}`);
+  process.exit(1);
+}
+console.log(`main.ts: pre-flight passed; handing the game in to ${out}`);
+
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
